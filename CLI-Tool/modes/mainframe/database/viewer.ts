@@ -15,6 +15,9 @@ import {
     queryRecords,
     getRecordById,
     deleteRecord,
+    syncAllRecordsToVsamCluster,
+    verifyVsamCluster,
+    fetchLiveVsamClusterRecords,
 } from "./vsam-storage.ts";
 import { ICONS } from "../../../terminal_ui/icons.ts";
 import { VSAM_CLUSTER_NAME } from "./vsam-jcl.ts";
@@ -121,6 +124,10 @@ export async function runDatabaseViewerMode(): Promise<void> {
                     label: `${ICONS.folder} Export History (JSON / TXT / CSV)`,
                 },
                 {
+                    value: "sync",
+                    label: `${ICONS.database} Sync & Verify Live TK5 VSAM Cluster (${VSAM_CLUSTER_NAME})`,
+                },
+                {
                     value: "exit",
                     label: `${ICONS.exit} Return to Mainframe Mode Menu`,
                 },
@@ -137,6 +144,8 @@ export async function runDatabaseViewerMode(): Promise<void> {
             await filterRecordsFlow();
         } else if (action === "export") {
             await exportRecordsFlow(records);
+        } else if (action === "sync") {
+            await syncVsamClusterFlow();
         }
     }
 }
@@ -423,5 +432,65 @@ async function exportRecordsFlow(records: MainframeExecutionRecord[]): Promise<v
 
     fs.writeFileSync(outPath, content, "utf-8");
     console.log(GREEN(`\n  ${ICONS.check} Exported ${records.length} records to: ${outPath}\n`));
+    await text({ message: "Press Enter to return..." });
+}
+
+// ─── Sync & Verify Live TK5 VSAM Cluster ──────────────────────────────────────
+
+async function syncVsamClusterFlow(): Promise<void> {
+    console.log();
+    const s = spinner();
+    s.start(`Syncing all local records to live TK5 VSAM KSDS (${VSAM_CLUSTER_NAME})...`);
+
+    const syncRes = await syncAllRecordsToVsamCluster(undefined, (msg) => {
+        s.message(msg);
+    });
+
+    if (!syncRes.success) {
+        s.stop(RED(`${ICONS.error} VSAM Sync failed: ${syncRes.error || "Unknown error"}`));
+        await text({ message: "Press Enter to return..." });
+        return;
+    }
+
+    s.stop(GREEN(`${ICONS.check} Synced ${syncRes.recordCount} records to ${VSAM_CLUSTER_NAME} (Job: ${syncRes.jobName || "N/A"})`));
+
+    const vs = spinner();
+    vs.start(`Verifying ${VSAM_CLUSTER_NAME} via IDCAMS LISTCAT...`);
+    const verifyRes = await verifyVsamCluster();
+
+    if (verifyRes.exists) {
+        vs.stop(
+            GREEN(
+                `${ICONS.check} Cluster verified: [${verifyRes.components?.join(", ") || "CLUSTER"}] • REC-TOTAL: ${verifyRes.recordCount ?? "?"} (Job: ${verifyRes.jobName || "N/A"})`,
+            ),
+        );
+    } else {
+        vs.stop(RED(`${ICONS.error} Cluster verification failed: ${verifyRes.error || "Not found"}`));
+        await text({ message: "Press Enter to return..." });
+        return;
+    }
+
+    const showLive = await confirm({
+        message: "Run IDCAMS PRINT CHAR to read back live 160-byte records from TK5?",
+        initialValue: false,
+    });
+
+    if (showLive && !isCancel(showLive)) {
+        const ps = spinner();
+        ps.start(`Reading live records from ${VSAM_CLUSTER_NAME}...`);
+        const liveRes = await fetchLiveVsamClusterRecords();
+        if (liveRes.error) {
+            ps.stop(RED(`${ICONS.error} Readback failed: ${liveRes.error}`));
+        } else {
+            ps.stop(GREEN(`${ICONS.check} Read back ${liveRes.records.length} records (Job: ${liveRes.jobName})`));
+            for (const rec of liveRes.records) {
+                console.log(
+                    `  ${CYAN(rec.id || "?")}  ${DIM(rec.executionType === "CODEBASE_PROJECT" ? "CODE" : "ASGN")}  ${YELLOW(rec.targetName || "")}  ${GREEN(rec.returnCode || "")}  ${DIM(`(${(rec.vsamRecord || "").length}B)`)}`,
+                );
+            }
+            console.log();
+        }
+    }
+
     await text({ message: "Press Enter to return..." });
 }

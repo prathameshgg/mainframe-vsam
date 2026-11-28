@@ -5,6 +5,14 @@
  *   1. Local structured JSON store (data/mainframe-vsam-history.json)
  *   2. Physical fixed-width VSAM KSDS file (data/HERC01.AUDIT.HIST.KSDS.dat)
  *   3. Real Hercules TK5 MVS VSAM Cluster (HERC01.AUDIT.HIST.KSDS) via IDCAMS
+ *
+ * VSAM SYNC STRATEGY (MVS 3.8j / Hercules TK5):
+ *   - On every saveExecutionRecord(), if TK5 is online, we call
+ *     syncAllRecordsToVsamCluster() which submits a 5-step JCL job:
+ *       CLEAN → STAGE (COBOL JOIN160) → SORTKEYS → VSAM (DEFINE+REPRO) → CLEANUP
+ *   - herculesSynced = true ONLY when DEFINE + REPRO end with RC <= 4
+ *   - Offline / timeout → herculesSynced stays false; local stores intact
+ *   - Local JSON + .dat stores are ALWAYS the authoritative fast store
  */
 
 import fs from "node:fs";
@@ -16,18 +24,27 @@ import type {
 } from "./types.ts";
 import {
     serializeToVsamRecord,
+    deserializeVsamRecord,
     toJulianDate,
     generateVsamKey,
     VSAM_RECORD_LENGTH,
 } from "./vsam-serializer.ts";
-import { VSAM_DATASET_NAME } from "./vsam-jcl.ts";
-import { buildUploadJcl } from "../jcl-templates.ts";
+import {
+    VSAM_CLUSTER_NAME,
+    VSAM_DATASET_NAME,
+    VSAM_SORT_NAME,
+    buildVsamFullSyncJcl,
+    buildVsamListcatJcl,
+    buildVsamPrintJcl,
+} from "./vsam-jcl.ts";
 import {
     submitJcl,
     pollJobUntilComplete,
     checkHerculesConnectivity,
+    getJobSysout,
 } from "../hercules-client.ts";
 import { defaultMainframeConfig } from "../types.ts";
+import type { MainframeConfig } from "../types.ts";
 import { getDataDir } from "../../../config/settings.ts";
 
 function getStorePaths() {
@@ -83,6 +100,7 @@ export function saveAllRecords(records: MainframeExecutionRecord[]): void {
 
 /**
  * Add a new execution record to the VSAM database and sync to Hercules TK5 if online.
+ * herculesSynced = true ONLY when the full DEFINE+REPRO pipeline ends with RC<=4.
  */
 export async function saveExecutionRecord(
     recordData: Omit<MainframeExecutionRecord, "id" | "julianDate" | "formattedTime" | "vsamRecord" | "timestamp"> & {
@@ -123,7 +141,7 @@ export async function saveExecutionRecord(
         vsamRecord,
     };
 
-    // Prepend (newest first)
+    // Prepend (newest first) to local store
     records.unshift(fullRecord);
     saveAllRecords(records);
 
@@ -133,22 +151,19 @@ export async function saveExecutionRecord(
     if (syncHercules) {
         try {
             const config = defaultMainframeConfig();
+            // Auto-detect printer file if not configured
+            if (!config.printerPath) {
+                const fallbackPrt = "F:\\Prathamesh\\Mainframe\\mvs-tk5\\mvs-tk5\\prt\\prt00e.txt";
+                if (fs.existsSync(fallbackPrt)) {
+                    config.printerPath = fallbackPrt;
+                }
+            }
             const conn = await checkHerculesConnectivity(config);
             if (conn.online) {
-                // Upload physical 160-byte VSAM records to HERC01.AUDIT.HIST.DATA on WORK01
-                const randSuffix = Math.floor(Math.random() * 9000 + 1000).toString();
-                const uploadJobName = `AUVU${randSuffix.slice(0, 4)}`;
-                const uploadContent = records.map((r) => r.vsamRecord).join("\n");
-                const dsn = `${config.datasetPrefix || "HERC01"}.AUDIT.HIST.DATA`;
-                const uploadJcl = buildUploadJcl(uploadJobName, dsn, uploadContent, 160, config.user, config.password);
-                await submitJcl(uploadJcl, config);
-                const syncConfig = { ...config, pollMaxAttempts: Math.min(config.pollMaxAttempts, 6) };
-                const uploadRes = await pollJobUntilComplete(uploadJobName, syncConfig, undefined, AbortSignal.timeout(12000));
-
-                if (uploadRes.success) {
-                    herculesSynced = true;
-                } else {
-                    error = uploadRes.error || `Upload failed with RC=${uploadRes.returnCode}`;
+                const result = await syncAllRecordsToVsamCluster(config);
+                herculesSynced = result.success;
+                if (!result.success) {
+                    error = result.error;
                 }
             }
         } catch (err) {
@@ -210,7 +225,230 @@ export function deleteRecord(id: string): boolean {
     return false;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// HERCULES TK5 VSAM SYNC FUNCTIONS
+// ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Sync all local records to the live Hercules TK5 VSAM KSDS cluster.
+ *
+ * Pipeline: CLEAN → COBUCG(JOIN160) → SORT → IDCAMS(DELETE+DEFINE+REPRO+LISTCAT)
+ *
+ * - Sorts records ascending by VSAM key (cols 1-28) before splitting
+ * - Splits each 160-byte vsamRecord into two 80-byte halves for inline DD * submission
+ * - COBUCG JOIN160 merges 2×80 → 160 on MVS (bypassing JES2 80-byte truncation)
+ * - SORT ensures ascending key order required by IDCAMS REPRO
+ * - herculesSynced = true ONLY when RC <= 4 (RC=0000 or CC=0004 COBOL compile warning)
+ *
+ * @param config     Mainframe config (uses defaultMainframeConfig() if omitted)
+ * @param onProgress Optional progress callback
+ */
+export async function syncAllRecordsToVsamCluster(
+    config?: MainframeConfig,
+    onProgress?: (msg: string) => void,
+): Promise<{ success: boolean; recordCount: number; error?: string; jobName?: string }> {
+    const cfg = config ?? defaultMainframeConfig();
+
+    // Load all records and sort ascending by VSAM key (cols 1-28 of serialized record)
+    const allRecords = loadAllRecords();
+    if (allRecords.length === 0) {
+        onProgress?.("No records to sync — cluster will be empty after DEFINE");
+        return { success: true, recordCount: 0 };
+    }
+
+    // Sort ascending by id (VSAM primary key, 28 chars)
+    const sortedRecords = [...allRecords].sort((a, b) =>
+        a.id.trim().localeCompare(b.id.trim())
+    );
+
+    // Build alternating 80-byte halves for each 160-byte record
+    const halfRecords: string[] = [];
+    for (const rec of sortedRecords) {
+        const vsam = (rec.vsamRecord || serializeToVsamRecord(rec))
+            .padEnd(VSAM_RECORD_LENGTH, " ")
+            .slice(0, VSAM_RECORD_LENGTH);
+        halfRecords.push(vsam.slice(0, 80));   // first half
+        halfRecords.push(vsam.slice(80, 160)); // second half
+    }
+
+    // Generate unique 8-char job name
+    const randSuffix = Math.floor(Math.random() * 9000 + 1000).toString();
+    const jobName = `AUVSYN${randSuffix}`.slice(0, 8).toUpperCase();
+
+    const volume = "WORK01";
+    const user     = cfg.user     || "HERC01";
+    const password = cfg.password || "CUL8TR";
+
+    onProgress?.(`Building VSAM full-sync JCL for ${sortedRecords.length} records (${halfRecords.length} half-cards)...`);
+
+    const jcl = buildVsamFullSyncJcl(
+        jobName,
+        halfRecords,
+        VSAM_CLUSTER_NAME,
+        VSAM_DATASET_NAME,
+        VSAM_SORT_NAME,
+        volume,
+        user,
+        password,
+    );
+
+    onProgress?.(`Submitting job ${jobName} to TK5...`);
+    await submitJcl(jcl, cfg);
+
+    onProgress?.(`Polling ${jobName} for completion...`);
+    const result = await pollJobUntilComplete(
+        jobName,
+        { ...cfg, pollMaxAttempts: Math.max(cfg.pollMaxAttempts || 20, 30) },
+        (attempt, max, status) => onProgress?.(`  ${jobName}: attempt ${attempt}/${max} — ${status}`),
+        AbortSignal.timeout(90_000),
+    );
+
+    if (result.success) {
+        onProgress?.(`${jobName} completed RC=${result.returnCode ?? "0"} — VSAM cluster synced ✓`);
+        return { success: true, recordCount: sortedRecords.length, jobName };
+    }
+
+    const errMsg = result.error || `Job ${jobName} ended with RC=${result.returnCode ?? "UNKNOWN"}`;
+    onProgress?.(`${jobName} FAILED: ${errMsg}`);
+    return { success: false, recordCount: 0, error: errMsg, jobName };
+}
+
+/**
+ * Verify that HERC01.AUDIT.HIST.KSDS cluster exists on TK5 via IDCAMS LISTCAT.
+ * Parses REC-TOTAL from the LISTCAT output in the printer file / syslog.
+ *
+ * @returns { exists, recordCount, components, raw, jobName, error }
+ */
+export async function verifyVsamCluster(
+    config?: MainframeConfig,
+): Promise<{
+    exists: boolean;
+    recordCount?: number;
+    components?: string[];
+    raw?: string;
+    jobName?: string;
+    error?: string;
+}> {
+    const cfg = config ?? defaultMainframeConfig();
+    if (!cfg.printerPath) {
+        const fallbackPrt = "F:\\Prathamesh\\Mainframe\\mvs-tk5\\mvs-tk5\\prt\\prt00e.txt";
+        if (fs.existsSync(fallbackPrt)) cfg.printerPath = fallbackPrt;
+    }
+
+    const randSuffix = Math.floor(Math.random() * 9000 + 1000).toString();
+    const jobName = `AUDLCT${randSuffix}`.slice(0, 8).toUpperCase();
+
+    const jcl = buildVsamListcatJcl(jobName, VSAM_CLUSTER_NAME, cfg.user || "HERC01", cfg.password || "CUL8TR");
+
+    await submitJcl(jcl, cfg);
+    const result = await pollJobUntilComplete(
+        jobName,
+        { ...cfg, pollMaxAttempts: 15 },
+        undefined,
+        AbortSignal.timeout(30_000),
+    );
+
+    if (!result.success) {
+        return { exists: false, jobName, error: result.error };
+    }
+
+    const raw = await getJobSysout(jobName, cfg);
+
+    // Parse LISTCAT output
+    const exists = raw.includes("CLUSTER") && !raw.includes("IDC3012I");
+    const components: string[] = [];
+    if (raw.includes("CLUSTER")) components.push("CLUSTER");
+    if (raw.includes("DATA ---")) components.push("DATA");
+    if (raw.includes("INDEX --")) components.push("INDEX");
+
+    const recTotalMatch = raw.match(/REC-TOTAL[^0-9]*(\d+)/i);
+    const recordCount = recTotalMatch?.[1] ? parseInt(recTotalMatch[1], 10) : undefined;
+
+    return { exists, recordCount, components, raw, jobName };
+}
+
+/**
+ * Fetch live records from HERC01.AUDIT.HIST.KSDS via IDCAMS PRINT CHAR.
+ * Reads output from the Hercules printer file (prt00e.txt) if configured.
+ *
+ * @returns Parsed MainframeExecutionRecord partials from the live VSAM cluster.
+ */
+export async function fetchLiveVsamClusterRecords(
+    config?: MainframeConfig,
+): Promise<{
+    records: Array<Partial<MainframeExecutionRecord>>;
+    jobName: string;
+    raw: string;
+    error?: string;
+}> {
+    const cfg = config ?? defaultMainframeConfig();
+    if (!cfg.printerPath) {
+        const fallbackPrt = "F:\\Prathamesh\\Mainframe\\mvs-tk5\\mvs-tk5\\prt\\prt00e.txt";
+        if (fs.existsSync(fallbackPrt)) cfg.printerPath = fallbackPrt;
+    }
+
+    const randSuffix = Math.floor(Math.random() * 9000 + 1000).toString();
+    const jobName = `AUDPRT${randSuffix}`.slice(0, 8).toUpperCase();
+
+    const jcl = buildVsamPrintJcl(jobName, VSAM_CLUSTER_NAME, cfg.user || "HERC01", cfg.password || "CUL8TR");
+
+    await submitJcl(jcl, cfg);
+    const result = await pollJobUntilComplete(
+        jobName,
+        { ...cfg, pollMaxAttempts: 15 },
+        undefined,
+        AbortSignal.timeout(30_000),
+    );
+
+    if (!result.success) {
+        return { records: [], jobName, raw: "", error: result.error };
+    }
+
+    const raw = await getJobSysout(jobName, cfg);
+
+    // Parse IDCAMS PRINT CHAR output:
+    // Each 160-byte record is printed as a 120-char line followed by a 40-char continuation line.
+    // Page headers ("1IDCAMS  SYSTEM SERVICES", "LISTING OF DATA SET", form-feeds) may appear between lines.
+    const records: Array<Partial<MainframeExecutionRecord>> = [];
+    const lines = raw.split("\n");
+
+    const isHeaderOrNoise = (l: string): boolean => {
+        const clean = l.replace(/[\r\f]/g, "").trim();
+        if (!clean) return true;
+        if (l.includes("\f")) return true;
+        if (/^1?IDCAMS\s+SYSTEM\s+SERVICES/i.test(clean)) return true;
+        if (/^LISTING\s+OF\s+DATA\s+SET/i.test(clean)) return true;
+        if (/^KEY\s+OF\s+RECORD/i.test(clean)) return true;
+        if (/^IDC\d{4}[IWAE]/i.test(clean)) return true;
+        return false;
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = (lines[i] ?? "").replace(/[\r\f]/g, "");
+        if (/^(CP|AS)-\d{8}-\d{6}-\d{8}/.test(line)) {
+            const part1 = line.padEnd(120, " ").slice(0, 120);
+            let part2 = "".padEnd(40, " ");
+            for (let j = i + 1; j < lines.length; j++) {
+                const candidate = lines[j] ?? "";
+                if (isHeaderOrNoise(candidate)) continue;
+                const cleanCand = candidate.replace(/[\r\f]/g, "");
+                if (/^(CP|AS)-\d{8}-\d{6}-\d{8}/.test(cleanCand)) break;
+                part2 = cleanCand.padEnd(40, " ").slice(0, 40);
+                i = j;
+                break;
+            }
+            const rec = deserializeVsamRecord(part1 + part2);
+            if (rec.id) records.push(rec);
+        }
+    }
+
+    return { records, jobName, raw };
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AUTO-SEED & REPORT PARSING (unchanged from original)
+// ─────────────────────────────────────────────────────────────────────────────
 
 /**
  * Auto-seed database from existing audit reports in the CLI directory
